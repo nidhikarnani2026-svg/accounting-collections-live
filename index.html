@@ -118,6 +118,7 @@
         .replace('%Y', String(date.getUTCFullYear())),
     };
     window.dash = dash;
+    window.__ask = (sql) => ask(sql);
 
     const el = (id) => document.getElementById(id);
     const saveSession = (s) => { session = s; try { s ? localStorage.setItem(STORE, JSON.stringify(s)) : localStorage.removeItem(STORE); } catch (e) {} };
@@ -273,6 +274,19 @@
     .ac-tabs { display: none; }
     .ac-view + .ac-view { break-before: page; }
   }
+  .cd-controls { margin: 18px 0 10px; display: flex; flex-direction: column; gap: 14px; }
+  .cd-modes { display: inline-flex; gap: 4px; background: color-mix(in srgb, var(--color-fg) 7%, transparent); padding: 4px; border-radius: 10px; width: fit-content; }
+  .cd-mode { font: inherit; font-size: 14px; border: 0; background: transparent; color: var(--color-fg-muted); padding: 7px 15px; border-radius: 7px; cursor: pointer; }
+  .cd-mode-on { background: var(--color-panel); color: var(--color-fg); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+  .cd-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+  .cd-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--color-fg-muted); }
+  .cd-field[hidden] { display: none; }
+  .cd-input { font: inherit; font-size: 15px; padding: 9px 11px; border: 1px solid var(--color-border-line); border-radius: 8px; background: var(--color-panel); color: var(--color-fg); }
+  .cd-apply { font: inherit; font-size: 15px; font-weight: 600; padding: 10px 22px; border: 0; border-radius: 8px; background: var(--color-fg); color: var(--color-bg); cursor: pointer; }
+  .cd-apply:disabled { opacity: .5; cursor: default; }
+  .cd-msg { margin: 0; font-size: 13px; color: var(--color-fg-muted); min-height: 1.1em; }
+  .cd-msg.cd-bad { color: var(--color-warn); }
+  #cd-results[hidden] { display: none; }
 </style>
 
 <div class="ac">
@@ -280,6 +294,7 @@
     <button class="ac-tab ac-tab-on" id="tab-daily" type="button" role="tab" aria-selected="true" data-view="daily">Daily</button>
     <button class="ac-tab" id="tab-weekly" type="button" role="tab" aria-selected="false" data-view="weekly">Weekly</button>
     <button class="ac-tab" id="tab-monthly" type="button" role="tab" aria-selected="false" data-view="monthly">Monthly</button>
+    <button class="ac-tab" id="tab-custom" type="button" role="tab" aria-selected="false" data-view="custom">Custom</button>
   </div>
 
   <section class="ac-view" id="daily" data-view="daily">
@@ -482,6 +497,46 @@
         <li>Grade C and D parties hold <span class="dash-skeleton" data-draw="v" data-source="monthly_summary" data-field="cd_outstanding" data-row="0" data-fmt="inr">—</span>.</li>
         <li>Tally has no depreciation ledger, so the month's P&amp;L cannot be confirmed complete.</li>
       </ol>
+    </div>
+  </section>
+
+  <section class="ac-view" id="custom" data-view="custom" hidden>
+    <div class="ac-head">
+      <p class="ac-eyebrow">Accounting and collections · custom period</p>
+      <h1 class="ac-headline">Pick a single day, or a date range, to see what came in and what was invoiced.</h1>
+      <p class="ac-src">Live from Tally · data available from 1 Apr 2026 onward</p>
+    </div>
+
+    <div class="cd-controls">
+      <div class="cd-modes" role="tablist" aria-label="Date mode">
+        <button type="button" class="cd-mode cd-mode-on" id="cd-mode-single" data-mode="single" aria-selected="true">Single day</button>
+        <button type="button" class="cd-mode" id="cd-mode-range" data-mode="range" aria-selected="false">Date range</button>
+      </div>
+      <div class="cd-fields">
+        <label class="cd-field" id="cd-single-wrap">Date<input type="date" id="cd-single" class="cd-input"></label>
+        <label class="cd-field" id="cd-from-wrap" hidden>From<input type="date" id="cd-from" class="cd-input"></label>
+        <label class="cd-field" id="cd-to-wrap" hidden>To<input type="date" id="cd-to" class="cd-input"></label>
+        <button type="button" class="cd-apply" id="cd-apply">Show</button>
+      </div>
+      <p class="cd-msg" id="cd-msg" role="status"></p>
+    </div>
+
+    <div class="ac-tiles" id="cd-results" hidden>
+      <div class="ac-tile">
+        <span class="ac-tile-label">Collected</span>
+        <span class="ac-tile-num" id="cd-collected">—</span>
+        <span class="ac-tile-sub"><span id="cd-window">—</span></span>
+      </div>
+      <div class="ac-tile">
+        <span class="ac-tile-label">Receipts</span>
+        <span class="ac-tile-num" id="cd-receipts">—</span>
+        <span class="ac-tile-sub">from <span id="cd-parties">—</span> parties</span>
+      </div>
+      <div class="ac-tile">
+        <span class="ac-tile-label">Invoiced (sales)</span>
+        <span class="ac-tile-num" id="cd-invoiced">—</span>
+        <span class="ac-tile-sub">billed in this period</span>
+      </div>
     </div>
   </section>
 
@@ -689,7 +744,7 @@
     either('overdue60', '.ac-if-over60', '.ac-if-noover60');
   });
 
-  const viewIds = ['daily', 'weekly', 'monthly'];
+  const viewIds = ['daily', 'weekly', 'monthly', 'custom'];
   let currentView = 'daily';
   const showView = (id, link) => {
     currentView = viewIds.includes(id) ? id : 'daily';
@@ -703,6 +758,77 @@
   };
   document.querySelectorAll('.ac-tab').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view, true)));
   showView((location.hash || '').replace('#', ''), false);
+
+  // --- Custom period: pick a single day or a From–To range, read live from Tally ---
+  (function customPeriod() {
+    const MIN_DATE = '2026-04-01';
+    const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s);
+    const todayStr = () => { const d = new Date(); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-'); };
+    const monthStart = () => todayStr().slice(0, 8) + '01';
+
+    const single = document.getElementById('cd-single');
+    const from = document.getElementById('cd-from');
+    const to = document.getElementById('cd-to');
+    const apply = document.getElementById('cd-apply');
+    const msg = document.getElementById('cd-msg');
+    const results = document.getElementById('cd-results');
+    const btnSingle = document.getElementById('cd-mode-single');
+    const btnRange = document.getElementById('cd-mode-range');
+    if (!single || !apply) return;
+
+    const today = todayStr();
+    [single, from, to].forEach((inp) => { inp.min = MIN_DATE; inp.max = today; });
+    single.value = today; from.value = monthStart(); to.value = today;
+    let mode = 'single';
+
+    const setMsg = (text, bad) => { msg.textContent = text || ''; msg.classList.toggle('cd-bad', !!bad); };
+    const setMode = (m) => {
+      mode = m;
+      const isSingle = m === 'single';
+      document.getElementById('cd-single-wrap').hidden = !isSingle;
+      document.getElementById('cd-from-wrap').hidden = isSingle;
+      document.getElementById('cd-to-wrap').hidden = isSingle;
+      btnSingle.classList.toggle('cd-mode-on', isSingle);
+      btnRange.classList.toggle('cd-mode-on', !isSingle);
+      btnSingle.setAttribute('aria-selected', isSingle ? 'true' : 'false');
+      btnRange.setAttribute('aria-selected', isSingle ? 'false' : 'true');
+      setMsg('');
+    };
+    btnSingle.addEventListener('click', () => setMode('single'));
+    btnRange.addEventListener('click', () => setMode('range'));
+
+    const buildSql = (s, e) => "WITH rc AS (SELECT count(*) AS receipts, count(DISTINCT party_ledger) AS parties, coalesce(sum(abs(amount)), 0) AS collected FROM tally_vouchers_v WHERE voucher_type = 'Receipt' AND is_cancelled IS NOT TRUE AND date BETWEEN DATE '" + s + "' AND DATE '" + e + "'), sl AS (SELECT -coalesce(sum(amount), 0) AS invoiced FROM tally_x_bill_lines WHERE voucher_type = 'Sales' AND bill_type = 'New Ref' AND date BETWEEN DATE '" + s + "' AND DATE '" + e + "') SELECT round(rc.collected::numeric, 0) AS collected, rc.receipts, rc.parties, round(sl.invoiced::numeric, 0) AS invoiced FROM rc CROSS JOIN sl";
+
+    async function runCustom() {
+      let s, e;
+      if (mode === 'single') { s = single.value; e = single.value; }
+      else { s = from.value; e = to.value; }
+      if (!isDate(s) || !isDate(e)) { setMsg('Please pick a valid date.', true); return; }
+      if (s > e) { setMsg('The From date must be on or before the To date.', true); return; }
+      if (e > today) { setMsg('That date is in the future.', true); return; }
+
+      apply.disabled = true;
+      setMsg('Reading from Tally…');
+      try {
+        const res = await window.__ask(buildSql(s, e));
+        const r = (res && Array.isArray(res.rows) ? res.rows[0] : null) || {};
+        document.getElementById('cd-collected').textContent = formats.inr(r.collected || 0);
+        document.getElementById('cd-receipts').textContent = formats.num(r.receipts || 0);
+        document.getElementById('cd-parties').textContent = formats.num(r.parties || 0);
+        document.getElementById('cd-invoiced').textContent = formats.inr(r.invoiced || 0);
+        document.getElementById('cd-window').textContent = mode === 'single' ? formats.day(s) : (formats.short(s) + ' to ' + formats.short(e));
+        results.hidden = false;
+        setMsg('');
+      } catch (err) {
+        results.hidden = true;
+        setMsg((err && err.message) || 'That did not load from Tally.', true);
+      } finally {
+        apply.disabled = false;
+      }
+    }
+    apply.addEventListener('click', runCustom);
+    setMode('single');
+  })();
   window.addEventListener('beforeprint', () => document.querySelectorAll('.ac-view').forEach((s) => { s.hidden = false; }));
   window.addEventListener('afterprint', () => showView(currentView, false));
 </script>

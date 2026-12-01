@@ -287,6 +287,23 @@
   .cd-msg { margin: 0; font-size: 13px; color: var(--color-fg-muted); min-height: 1.1em; }
   .cd-msg.cd-bad { color: var(--color-warn); }
   #cd-results[hidden] { display: none; }
+  .cd-tile { cursor: pointer; position: relative; transition: border-color .12s; }
+  .cd-tile:hover, .cd-tile:focus-visible { border-color: var(--color-fg-muted); outline: none; }
+  .cd-tile-more { display: inline-block; margin-top: 10px; font-size: 12px; color: var(--color-fg-muted); font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .cd-tile:hover .cd-tile-more, .cd-tile.cd-tile-on .cd-tile-more { color: var(--color-fg); }
+  .cd-detail { margin-top: 20px; }
+  .cd-detail[hidden] { display: none; }
+  .cd-detail-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .cd-detail-title { font-size: 15px; font-weight: 600; margin: 0; }
+  .cd-detail-close { font: inherit; font-size: 13px; border: 0; background: transparent; color: var(--color-fg-muted); cursor: pointer; text-decoration: underline; }
+  .cd-table-wrap { overflow-x: auto; }
+  .cd-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .cd-table th, .cd-table td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--color-border-line); white-space: nowrap; }
+  .cd-table th { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-fg-muted); font-weight: 500; }
+  .cd-table td.cd-party, .cd-table th.cd-party { white-space: normal; }
+  .cd-table td.cd-num, .cd-table th.cd-num { text-align: right; font-variant-numeric: tabular-nums; }
+  .cd-table tfoot td { font-weight: 600; border-top: 2px solid var(--color-border-line); border-bottom: 0; }
+  .cd-detail-empty { color: var(--color-fg-muted); font-size: 14px; padding: 8px 0; }
 </style>
 
 <div class="ac">
@@ -522,21 +539,32 @@
     </div>
 
     <div class="ac-tiles" id="cd-results" hidden>
-      <div class="ac-tile">
+      <div class="ac-tile cd-tile" data-detail="receipts" role="button" tabindex="0" aria-expanded="false">
         <span class="ac-tile-label">Collected</span>
         <span class="ac-tile-num" id="cd-collected">—</span>
         <span class="ac-tile-sub"><span id="cd-window">—</span></span>
+        <span class="cd-tile-more">View each receipt ›</span>
       </div>
-      <div class="ac-tile">
+      <div class="ac-tile cd-tile" data-detail="parties" role="button" tabindex="0" aria-expanded="false">
         <span class="ac-tile-label">Receipts</span>
         <span class="ac-tile-num" id="cd-receipts">—</span>
         <span class="ac-tile-sub">from <span id="cd-parties">—</span> parties</span>
+        <span class="cd-tile-more">View party-wise ›</span>
       </div>
-      <div class="ac-tile">
+      <div class="ac-tile cd-tile" data-detail="invoices" role="button" tabindex="0" aria-expanded="false">
         <span class="ac-tile-label">Invoiced (sales)</span>
         <span class="ac-tile-num" id="cd-invoiced">—</span>
         <span class="ac-tile-sub">billed in this period</span>
+        <span class="cd-tile-more">View each invoice ›</span>
       </div>
+    </div>
+
+    <div class="cd-detail" id="cd-detail" hidden>
+      <div class="cd-detail-head">
+        <p class="cd-detail-title" id="cd-detail-title">Details</p>
+        <button type="button" class="cd-detail-close" id="cd-detail-close">Close</button>
+      </div>
+      <div id="cd-detail-body"></div>
     </div>
   </section>
 
@@ -780,6 +808,7 @@
     [single, from, to].forEach((inp) => { inp.min = MIN_DATE; inp.max = today; });
     single.value = today; from.value = monthStart(); to.value = today;
     let mode = 'single';
+    let lastWindow = null;
 
     const setMsg = (text, bad) => { msg.textContent = text || ''; msg.classList.toggle('cd-bad', !!bad); };
     const setMode = (m) => {
@@ -818,6 +847,8 @@
         document.getElementById('cd-invoiced').textContent = formats.inr(r.invoiced || 0);
         document.getElementById('cd-window').textContent = mode === 'single' ? formats.day(s) : (formats.short(s) + ' to ' + formats.short(e));
         results.hidden = false;
+        lastWindow = { s: s, e: e, mode: mode };
+        closeDetail();
         setMsg('');
       } catch (err) {
         results.hidden = true;
@@ -827,6 +858,120 @@
       }
     }
     apply.addEventListener('click', runCustom);
+
+    // --- Inline drill-down: click a result tile to see the rows behind the number ---
+    const between = (s, e) => "date BETWEEN DATE '" + s + "' AND DATE '" + e + "'";
+    const detailSql = {
+      receipts: (s, e) => "SELECT to_char(date, 'YYYY-MM-DD') AS date, party_ledger AS party, coalesce(voucher_number, '') AS voucher, round(abs(amount)::numeric, 0) AS amount FROM tally_vouchers_v WHERE voucher_type = 'Receipt' AND is_cancelled IS NOT TRUE AND " + between(s, e) + " ORDER BY date DESC, abs(amount) DESC",
+      parties: (s, e) => "SELECT party_ledger AS party, count(*) AS receipts, round(sum(abs(amount))::numeric, 0) AS amount FROM tally_vouchers_v WHERE voucher_type = 'Receipt' AND is_cancelled IS NOT TRUE AND " + between(s, e) + " GROUP BY 1 ORDER BY amount DESC",
+      invoices: (s, e) => "SELECT to_char(date, 'YYYY-MM-DD') AS date, ledger AS party, bill_name AS invoice, round((-amount)::numeric, 0) AS amount FROM tally_x_bill_lines WHERE voucher_type = 'Sales' AND bill_type = 'New Ref' AND " + between(s, e) + " ORDER BY date DESC, (-amount) DESC",
+    };
+    const detailCols = {
+      receipts: [['date', 'Date', 'short'], ['party', 'Party', 'party'], ['voucher', 'Voucher no.', 'text'], ['amount', 'Amount', 'inr']],
+      parties: [['party', 'Party', 'party'], ['receipts', 'Receipts', 'num'], ['amount', 'Collected', 'inr']],
+      invoices: [['date', 'Date', 'short'], ['party', 'Party', 'party'], ['invoice', 'Invoice no.', 'text'], ['amount', 'Amount', 'inr']],
+    };
+    const detailTitles = { receipts: 'Every receipt', parties: 'Party-wise receipts', invoices: 'Every sales invoice' };
+
+    const detailPanel = document.getElementById('cd-detail');
+    const detailBody = document.getElementById('cd-detail-body');
+    const detailTitle = document.getElementById('cd-detail-title');
+    let activeTile = null;
+
+    function windowLabel() {
+      if (!lastWindow) return '';
+      return lastWindow.mode === 'single' ? formats.day(lastWindow.s) : (formats.short(lastWindow.s) + ' to ' + formats.short(lastWindow.e));
+    }
+    function setActive(tile) {
+      if (activeTile) { activeTile.classList.remove('cd-tile-on'); activeTile.setAttribute('aria-expanded', 'false'); }
+      activeTile = tile;
+      if (tile) { tile.classList.add('cd-tile-on'); tile.setAttribute('aria-expanded', 'true'); }
+    }
+    function closeDetail() {
+      detailPanel.hidden = true;
+      detailBody.replaceChildren();
+      setActive(null);
+    }
+    function cell(text, numeric, isParty) {
+      const td = document.createElement('td');
+      td.textContent = (text === null || text === undefined || text === '') ? '—' : text;
+      if (numeric) td.className = 'cd-num';
+      if (isParty) td.className = 'cd-party';
+      return td;
+    }
+    function renderTable(type, rows) {
+      const cols = detailCols[type];
+      const table = document.createElement('table');
+      table.className = 'cd-table';
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      cols.forEach((c) => {
+        const th = document.createElement('th');
+        th.textContent = c[1];
+        if (c[2] === 'inr' || c[2] === 'num') th.className = 'cd-num';
+        else if (c[2] === 'party') th.className = 'cd-party';
+        htr.appendChild(th);
+      });
+      thead.appendChild(htr);
+      table.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      rows.forEach((r) => {
+        const tr = document.createElement('tr');
+        cols.forEach((c) => {
+          const raw = r[c[0]];
+          const numeric = c[2] === 'inr' || c[2] === 'num';
+          const text = (raw === null || raw === undefined || raw === '') ? '' : (formats[c[2]] || formats.text)(raw);
+          tr.appendChild(cell(text, numeric, c[2] === 'party'));
+        });
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      if (rows.length) {
+        const tfoot = document.createElement('tfoot');
+        const ftr = document.createElement('tr');
+        cols.forEach((c, i) => {
+          const td = document.createElement('td');
+          if (i === 0) td.textContent = 'Total · ' + rows.length + (type === 'parties' ? ' parties' : ' rows');
+          else if (c[2] === 'inr') { td.textContent = formats.inr(rows.reduce((s, r) => s + Number(r[c[0]] || 0), 0)); td.className = 'cd-num'; }
+          else if (c[2] === 'num') { td.textContent = formats.num(rows.reduce((s, r) => s + Number(r[c[0]] || 0), 0)); td.className = 'cd-num'; }
+          ftr.appendChild(td);
+        });
+        tfoot.appendChild(ftr);
+        table.appendChild(tfoot);
+      }
+      const wrap = document.createElement('div');
+      wrap.className = 'cd-table-wrap';
+      wrap.appendChild(table);
+      return wrap;
+    }
+    function message(text) {
+      const p = document.createElement('p');
+      p.className = 'cd-detail-empty';
+      p.textContent = text;
+      return p;
+    }
+    async function openDetail(tile) {
+      if (!lastWindow) return;
+      if (activeTile === tile) { closeDetail(); return; }
+      const type = tile.dataset.detail;
+      setActive(tile);
+      detailTitle.textContent = detailTitles[type] + ' · ' + windowLabel();
+      detailBody.replaceChildren(message('Reading from Tally…'));
+      detailPanel.hidden = false;
+      try {
+        const res = await window.__ask(detailSql[type](lastWindow.s, lastWindow.e));
+        const rows = (res && Array.isArray(res.rows)) ? res.rows : [];
+        detailBody.replaceChildren(rows.length ? renderTable(type, rows) : message('Nothing in this period.'));
+      } catch (err) {
+        detailBody.replaceChildren(message((err && err.message) || 'Could not load the details.'));
+      }
+    }
+    document.querySelectorAll('#cd-results .cd-tile').forEach((tile) => {
+      tile.addEventListener('click', () => openDetail(tile));
+      tile.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openDetail(tile); } });
+    });
+    document.getElementById('cd-detail-close').addEventListener('click', closeDetail);
+
     setMode('single');
   })();
   window.addEventListener('beforeprint', () => document.querySelectorAll('.ac-view').forEach((s) => { s.hidden = false; }));

@@ -976,6 +976,149 @@
   })();
   window.addEventListener('beforeprint', () => document.querySelectorAll('.ac-view').forEach((s) => { s.hidden = false; }));
   window.addEventListener('afterprint', () => showView(currentView, false));
+
+  // --- Click-to-open details for the Daily / Weekly / Monthly tiles ---
+  (function tileDrills() {
+    const DS = (id) => { const d = dash.data(id); return (d && d.status === 'ok' && Array.isArray(d.data)) ? d.data : null; };
+    const monthStr = () => { const m = DS('months'); return (m && m[0]) ? String(m[0].month) : null; };     // 'YYYY-MM'
+    const monthBetween = () => { const m = monthStr(); return m ? ("date >= DATE '" + m + "-01' AND date < (DATE '" + m + "-01' + interval '1 month')") : null; };
+    const WAGES = "('Basic Wages','Basic Salary','Other Allowances','Over Time - Other Allowances','Over Time - Basic Salary','Employer EPS @ 8.33 %','Employer ESI Contribution','Employer EPF @ 3.67 %','Puja Bonus')";
+
+    // Each drill: title, columns [field,label,fmt], and rows() returning an array,
+    // null (still loading / no context), or a Promise of an array (live query).
+    const DRILLS = {
+      // DAILY
+      daily_collected: { title: 'Today’s receipts', cols: [['party', 'Party', 'party'], ['receipts', 'Receipts', 'num'], ['amount', 'Collected', 'inr']],
+        rows: () => { const r = DS('receipts'); return r && r.filter((x) => Number(x.is_today) === 1).map((x) => ({ party: x.party, receipts: Number(x.receipts), amount: Number(x.amount) })); } },
+      daily_due: { title: 'Due today', cols: [['party', 'Party', 'party'], ['terms_used', 'Terms (days)', 'num'], ['due_today', 'Due today', 'inr']],
+        rows: () => { const a = DS('ageing'); return a && a.filter((x) => Number(x.due_today) > 0).sort((x, y) => y.due_today - x.due_today); } },
+      daily_checks: { title: 'Receipts to check today', cols: [['party', 'Party', 'party'], ['invoice', 'Invoice', 'text'], ['invoice_value', 'Invoice', 'inr'], ['received', 'Received', 'inr'], ['still_open', 'Still open', 'inr']],
+        rows: () => { const c = DS('receipt_checks'); return c && c.filter((x) => Number(x.is_today) === 1); } },
+      daily_flags: { title: 'Red-flag orders', cols: [['party', 'Party', 'party'], ['days_late', 'Days late', 'num'], ['proforma_value', 'Proformas', 'inr'], ['overdue', 'Overdue', 'inr']],
+        rows: () => DS('red_flags') },
+      // WEEKLY
+      week_collected: { title: 'This week’s receipts', cols: [['party', 'Party', 'party'], ['receipts', 'Receipts', 'num'], ['amount', 'Collected', 'inr']],
+        rows: () => { const w = DS('week'); if (!w || !w[0]) return null; const s = w[0].week_start, e = w[0].week_end;
+          return window.__ask("SELECT party_ledger AS party, count(*) AS receipts, round(sum(abs(amount))::numeric, 0) AS amount FROM tally_vouchers_v WHERE voucher_type = 'Receipt' AND is_cancelled IS NOT TRUE AND date BETWEEN DATE '" + s + "' AND DATE '" + e + "' GROUP BY 1 ORDER BY amount DESC").then((r) => (r && Array.isArray(r.rows)) ? r.rows : []); } },
+      week_cashin: { title: 'Due in the next 30 days', cols: [['party', 'Party', 'party'], ['terms_used', 'Terms (days)', 'num'], ['due_next30', 'Due', 'inr']],
+        rows: () => { const a = DS('ageing'); return a && a.filter((x) => Number(x.due_next30) > 0).sort((x, y) => y.due_next30 - x.due_next30); } },
+      week_cashout: { title: 'Money due out · next 30 days', cols: [['head', 'Head', 'party'], ['amount', 'Amount', 'inr']],
+        rows: () => { const c = DS('cash_out'); if (!c || !c[0]) return null; const r = c[0];
+          return [{ head: 'Suppliers', amount: Number(r.suppliers) }, { head: 'Wages', amount: Number(r.wages) }, { head: 'GST', amount: Number(r.gst) }, { head: 'TDS', amount: Number(r.tds) }].filter((x) => x.amount); } },
+      week_over60: { title: 'Overdue past 60 days', cols: [['party', 'Party', 'party'], ['grade', 'Grade', 'text'], ['oldest_days', 'Oldest (days)', 'num'], ['over60', 'Over 60d', 'inr']],
+        rows: () => DS('overdue60') },
+      // MONTHLY
+      month_outstanding: { title: 'Outstanding by party', cols: [['party', 'Party', 'party'], ['grade', 'Grade', 'text'], ['oldest_days', 'Oldest (days)', 'num'], ['owes', 'Owes', 'inr']],
+        rows: () => { const a = DS('ageing'); return a && a.filter((x) => Number(x.owes) > 0).sort((x, y) => y.owes - x.owes).map((x) => ({ party: x.party, grade: x.grade, oldest_days: Number(x.oldest_days), owes: Number(x.owes) })); } },
+      month_material: { title: 'Material issued — by item', cols: [['stock_item', 'Item', 'party'], ['amount', 'Amount', 'inr']],
+        rows: () => { const b = monthBetween(); if (!b) return null;
+          return window.__ask("SELECT stock_item, round(sum(amount)::numeric, 0) AS amount FROM tally_x_item_lines WHERE voucher_type = 'SJ-MATERIALS ISSUED' AND kind = 'consumed' AND is_cancelled IS NOT TRUE AND is_optional IS NOT TRUE AND " + b + " GROUP BY 1 ORDER BY amount DESC").then((r) => (r && Array.isArray(r.rows)) ? r.rows : []); } },
+      month_wages: { title: 'Wages — by head', cols: [['ledger', 'Head', 'party'], ['amount', 'Amount', 'inr']],
+        rows: () => { const b = monthBetween(); if (!b) return null;
+          return window.__ask("SELECT ledger, round((-sum(amount))::numeric, 0) AS amount FROM tally_x_entries WHERE ledger IN " + WAGES + " AND " + b + " GROUP BY 1 ORDER BY amount DESC").then((r) => (r && Array.isArray(r.rows)) ? r.rows : []); } },
+      month_marketing: { title: 'Marketing — by ledger', cols: [['ledger', 'Ledger', 'party'], ['amount', 'Amount', 'inr']],
+        rows: () => { const b = monthBetween(); if (!b) return null;
+          return window.__ask("SELECT ledger, round((-sum(amount))::numeric, 0) AS amount FROM tally_x_entries WHERE (ledger ILIKE 'Advertisement%' OR ledger ILIKE 'AMAZON CA%') AND " + b + " GROUP BY 1 ORDER BY amount DESC").then((r) => (r && Array.isArray(r.rows)) ? r.rows : []); } },
+    };
+
+    // tile id -> drill key, per view
+    const WIRING = {
+      daily: { 'tile-cash-collected': 'daily_collected', 'tile-due-today': 'daily_due', 'tile-receipts-to-check': 'daily_checks', 'tile-red-flags': 'daily_flags' },
+      weekly: { 'tile-collected': 'week_collected', 'tile-cash-in': 'week_cashin', 'tile-cash-out': 'week_cashout', 'tile-overdue-60': 'week_over60' },
+      monthly: { 'tile-outstanding': 'month_outstanding', 'tile-material': 'month_material', 'tile-wages': 'month_wages', 'tile-marketing': 'month_marketing' },
+    };
+
+    const num = (f) => f === 'inr' || f === 'num' || f === 'pct';
+    function buildTable(drill, rows) {
+      const cols = drill.cols;
+      const table = document.createElement('table');
+      table.className = 'cd-table';
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      cols.forEach((c) => { const th = document.createElement('th'); th.textContent = c[1]; if (num(c[2])) th.className = 'cd-num'; else if (c[2] === 'party') th.className = 'cd-party'; htr.appendChild(th); });
+      thead.appendChild(htr); table.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      rows.forEach((r) => {
+        const tr = document.createElement('tr');
+        cols.forEach((c) => {
+          const raw = r[c[0]];
+          const td = document.createElement('td');
+          td.textContent = (raw === null || raw === undefined || raw === '') ? '—' : (formats[c[2]] || formats.text)(raw);
+          if (num(c[2])) td.className = 'cd-num'; else if (c[2] === 'party') td.className = 'cd-party';
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      if (rows.length) {
+        const tfoot = document.createElement('tfoot');
+        const ftr = document.createElement('tr');
+        cols.forEach((c, i) => {
+          const td = document.createElement('td');
+          if (i === 0) td.textContent = 'Total · ' + rows.length + ' rows';
+          else if (num(c[2])) { const t = rows.reduce((s, r) => s + Number(r[c[0]] || 0), 0); td.textContent = c[2] === 'inr' ? formats.inr(t) : formats.num(t); td.className = 'cd-num'; }
+          ftr.appendChild(td);
+        });
+        tfoot.appendChild(ftr); table.appendChild(tfoot);
+      }
+      const wrap = document.createElement('div'); wrap.className = 'cd-table-wrap'; wrap.appendChild(table); return wrap;
+    }
+    function msg(panel, text) { panel.body.replaceChildren(Object.assign(document.createElement('p'), { className: 'cd-detail-empty', textContent: text })); }
+
+    const panels = {};
+    const active = {};
+    ['daily', 'weekly', 'monthly'].forEach((v) => {
+      const view = document.getElementById(v);
+      const tiles = view && view.querySelector('.ac-tiles');
+      if (!tiles) return;
+      const panel = document.createElement('div');
+      panel.className = 'cd-detail'; panel.id = v + '-detail'; panel.hidden = true;
+      panel.innerHTML = '<div class="cd-detail-head"><p class="cd-detail-title"></p><button type="button" class="cd-detail-close">Close</button></div><div class="cd-detail-body"></div>';
+      tiles.insertAdjacentElement('afterend', panel);
+      const ref = { el: panel, title: panel.querySelector('.cd-detail-title'), body: panel.querySelector('.cd-detail-body') };
+      panels[v] = ref;
+      panel.querySelector('.cd-detail-close').addEventListener('click', () => closeDrill(v));
+    });
+
+    function setActive(v, tile) {
+      if (active[v]) { active[v].classList.remove('cd-tile-on'); active[v].setAttribute('aria-expanded', 'false'); }
+      active[v] = tile;
+      if (tile) { tile.classList.add('cd-tile-on'); tile.setAttribute('aria-expanded', 'true'); }
+    }
+    function closeDrill(v) { const p = panels[v]; if (!p) return; p.el.hidden = true; p.body.replaceChildren(); setActive(v, null); }
+
+    async function openDrill(v, tile, key) {
+      const p = panels[v]; const drill = DRILLS[key]; if (!p || !drill) return;
+      if (active[v] === tile) { closeDrill(v); return; }
+      setActive(v, tile);
+      p.title.textContent = drill.title;
+      p.el.hidden = false;
+      let out;
+      try { out = drill.rows(); } catch (e) { out = null; }
+      if (out === null || out === undefined) { msg(p, 'Still loading from Tally — try again in a moment.'); return; }
+      if (out && typeof out.then === 'function') {
+        msg(p, 'Reading from Tally…');
+        try { out = await out; } catch (e) { msg(p, (e && e.message) || 'Could not load the details.'); return; }
+      }
+      const rows = Array.isArray(out) ? out : [];
+      p.body.replaceChildren(rows.length ? buildTable(drill, rows) : Object.assign(document.createElement('p'), { className: 'cd-detail-empty', textContent: 'Nothing to show here.' }));
+      p.el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+
+    Object.keys(WIRING).forEach((v) => {
+      Object.keys(WIRING[v]).forEach((tileId) => {
+        const tile = document.getElementById(tileId); if (!tile) return;
+        const key = WIRING[v][tileId];
+        tile.classList.add('cd-tile');
+        tile.setAttribute('role', 'button');
+        tile.setAttribute('tabindex', '0');
+        tile.setAttribute('aria-expanded', 'false');
+        tile.appendChild(Object.assign(document.createElement('span'), { className: 'cd-tile-more', textContent: 'View details ›' }));
+        tile.addEventListener('click', () => openDrill(v, tile, key));
+        tile.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openDrill(v, tile, key); } });
+      });
+    });
+  })();
 </script>
 
 </div>

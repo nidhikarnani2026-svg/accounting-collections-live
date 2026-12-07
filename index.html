@@ -37,6 +37,13 @@
   .live-input { font: inherit; font-size: 15px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--color-border-line); background: var(--color-bg); color: var(--color-fg); }
   .live-submit { font: inherit; font-weight: 600; padding: 11px 14px; border-radius: 8px; border: 0; background: var(--color-ok); color: var(--color-panel); cursor: pointer; }
   .live-submit[disabled] { opacity: .6; cursor: default; }
+  #app.is-dimmed { filter: grayscale(.45) opacity(.5); pointer-events: none; }
+  .live-relogin { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; padding: 16px 18px; border-radius: var(--cds-radius); background: color-mix(in srgb, var(--color-warn) 12%, var(--color-panel)); border: 1px solid color-mix(in srgb, var(--color-warn) 45%, var(--color-border-line)); }
+  .live-relogin-ic { font-size: 22px; line-height: 1; }
+  .live-relogin-tx { flex: 1 1 auto; min-width: 0; font-size: 14px; line-height: 1.4; color: var(--color-warn); }
+  .live-relogin-tx strong { color: var(--color-fg); }
+  .live-relogin-btn { font: inherit; font-weight: 600; white-space: nowrap; padding: 11px 22px; border-radius: 9px; border: 0; background: var(--color-ok); color: var(--color-panel); cursor: pointer; }
+  .live-relogin-btn:hover { filter: brightness(1.05); }
 </style>
 </head>
 <body>
@@ -50,6 +57,12 @@
   <button class="live-submit" id="login-submit" type="submit">Sign in</button>
   <p class="live-bad" id="login-error" role="alert" hidden></p>
 </form>
+
+<div class="live-relogin" id="relogin" hidden role="alert">
+  <span class="live-relogin-ic" aria-hidden="true">🔒</span>
+  <span class="live-relogin-tx"><strong>You've been signed out for safety.</strong> The figures below are from your last check. Sign in again to load today's live data.</span>
+  <button class="live-relogin-btn" id="relogin-signin" type="button">Sign in</button>
+</div>
 
 <div id="app" hidden>
 <div class="live-bar">
@@ -76,7 +89,7 @@
     const STORE = 'accounting-dashboard-session';
 
     const datasets = {}, states = {}, calcs = {}, draws = [], watchers = [];
-    let cache = {}, session = null, timer = null, loadingNow = false;
+    let cache = {}, session = null, timer = null, loadingNow = false, refreshing = null, everLoaded = false;
     Object.keys(QUERIES).forEach((id) => { states[id] = 'loading'; });
 
     const dash = {
@@ -134,7 +147,17 @@
     }
     async function freshToken() {
       if (!session) throw new Error('Please sign in again.');
-      if (Date.now() > session.expires_at - 60000) saveSession(await auth('refresh_token', {refresh_token: session.refresh_token}));
+      if (Date.now() > session.expires_at - 60000) {
+        if (!refreshing) {
+          const rt = session.refresh_token;
+          refreshing = auth('refresh_token', {refresh_token: rt})
+            .then((s) => { saveSession(s); })
+            .catch(() => { saveSession(null); throw new Error('Please sign in again.'); })
+            .finally(() => { refreshing = null; });
+        }
+        await refreshing;
+      }
+      if (!session) throw new Error('Please sign in again.');
       return session.access_token;
     }
     async function ask(sql) {
@@ -151,10 +174,19 @@
 
     function showLogin(message) {
       clearInterval(timer);
+      el('relogin').hidden = true;
+      el('app').classList.remove('is-dimmed');
       el('app').hidden = true;
       el('login').hidden = false;
       el('login-error').hidden = !message;
       el('login-error').textContent = message || '';
+    }
+    function showBanner() {
+      clearInterval(timer);
+      el('login').hidden = true;
+      el('app').hidden = false;
+      el('app').classList.add('is-dimmed');
+      el('relogin').hidden = false;
     }
     function setStatus(text, bad) {
       el('live-status').textContent = text;
@@ -167,20 +199,25 @@
       setStatus('Loading from Tally…');
       let asOf = null, minutes = null, failed = 0, signIn = null;
       await Promise.all(Object.keys(QUERIES).map(async (id) => {
-        try {
-          const answer = await ask(QUERIES[id]);
-          datasets[id] = Array.isArray(answer.rows) ? answer.rows : [];
-          states[id] = 'ok';
-          if (answer.data_as_of) { asOf = answer.data_as_of; minutes = answer.minutes_ago; }
-        } catch (e) {
-          if (/sign in again|no access|switched off|super-admin/i.test(e.message)) signIn = e.message;
-          if (states[id] !== 'ok') states[id] = 'error';
-          failed += 1;
-          console.error(id, e.message);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const answer = await ask(QUERIES[id]);
+            datasets[id] = Array.isArray(answer.rows) ? answer.rows : [];
+            states[id] = 'ok';
+            if (answer.data_as_of) { asOf = answer.data_as_of; minutes = answer.minutes_ago; }
+            return;
+          } catch (e) {
+            if (/sign in again|no access|switched off|super-admin/i.test(e.message)) { signIn = e.message; return; }
+            if (attempt === 0) { await new Promise((r) => setTimeout(r, 2500)); continue; }
+            if (states[id] !== 'ok') states[id] = 'error';
+            failed += 1;
+            console.error(id, e.message);
+          }
         }
       }));
       loadingNow = false;
-      if (signIn) { saveSession(null); showLogin(signIn); return; }
+      if (Object.keys(QUERIES).some((id) => states[id] === 'ok')) everLoaded = true;
+      if (signIn) { saveSession(null); if (everLoaded) showBanner(); else showLogin(signIn); return; }
       cache = {};
       run();
       const checked = new Date().toLocaleTimeString('en-IN', {hour: '2-digit', minute: '2-digit'});
@@ -189,6 +226,8 @@
     }
 
     function start() {
+      el('relogin').hidden = true;
+      el('app').classList.remove('is-dimmed');
       el('login').hidden = true;
       el('app').hidden = false;
       load();
@@ -220,6 +259,8 @@
         if (token) fetch(SUPABASE_URL + '/auth/v1/logout', {method: 'POST', headers: {'apikey': PUBLIC_KEY, 'Authorization': 'Bearer ' + token}}).catch(() => {});
         showLogin('');
       });
+      el('relogin-signin').addEventListener('click', () => showLogin(''));
+      window.addEventListener('online', () => { if (session && !el('app').hidden) load(); });
       document.addEventListener('visibilitychange', () => { if (!document.hidden && session && !el('app').hidden) load(); });
       run();
       session = readSession();
